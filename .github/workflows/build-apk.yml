@@ -102,7 +102,7 @@ jobs:
           echo "Project: $CSPROJ  ($TFM)"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
@@ -111,6 +111,26 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: ${{ steps.proj.outputs.dotnet }}
+
+      # Runner la .NET 11 preview default ah irukku -> net8.0-android error (NETSDK1202).
+      # global.json vechu SDK-ah project version ku pin pannrom (workload install ku MUNNADI).
+      - name: Pin .NET SDK
+        shell: bash
+        run: |
+          MAJOR="${{ steps.proj.outputs.dotnet }}"
+          MAJOR="${MAJOR%%.*}"
+          cat > global.json <<JSON
+          {
+            "sdk": {
+              "version": "${MAJOR}.0.100",
+              "rollForward": "latestFeature",
+              "allowPrerelease": false
+            }
+          }
+          JSON
+          sed -i 's/^          //' global.json
+          cat global.json
+          dotnet --version
 
       - name: Cache NuGet
         uses: actions/cache@v4
