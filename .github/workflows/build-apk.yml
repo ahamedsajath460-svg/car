@@ -1,0 +1,213 @@
+name: Build APK
+
+# Zip upload pannina (or code push pannina) automatic ah APK build aagum.
+on:
+  push:
+    paths:
+      - '**.zip'
+      - '**.cs'
+      - '**.csproj'
+      - '**.xml'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Specific zip path in repo (optional, blank = auto detect)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ---------------------------------------------------------------
+      # 1. Project kandupidi: input zip > zip in this push > root csproj > latest zip
+      # ---------------------------------------------------------------
+      - name: Find project (auto extract zip)
+        id: proj
+        shell: bash
+        env:
+          INPUT_ZIP: ${{ github.event.inputs.zip_path }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          ZIP=""
+
+          if [ -n "${INPUT_ZIP:-}" ] && [ -f "$INPUT_ZIP" ]; then
+            ZIP="$INPUT_ZIP"
+          fi
+
+          if [ -z "$ZIP" ]; then
+            if [ -n "${BEFORE_SHA:-}" ] && ! echo "$BEFORE_SHA" | grep -qE '^0+$' && git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+              CHANGED=$(git diff --name-only --diff-filter=AM "$BEFORE_SHA" "$GITHUB_SHA" -- '*.zip' || true)
+            else
+              CHANGED=$(git diff-tree --no-commit-id --name-only -r --diff-filter=AM "$GITHUB_SHA" -- '*.zip' || true)
+            fi
+            ZIP=$(printf '%s\n' "$CHANGED" | grep -v '^$' | tail -1 || true)
+          fi
+
+          if [ -z "$ZIP" ]; then
+            ROOT=$(find . -maxdepth 3 -name '*.csproj' -not -path './_project/*' -print | head -1 || true)
+            if [ -z "$ROOT" ]; then
+              ZIP=$(git log --name-only --diff-filter=AM --format= -- '*.zip' | grep -v '^$' | head -1 || true)
+            fi
+          fi
+
+          if [ -n "$ZIP" ]; then
+            echo "Using ZIP: $ZIP"
+            rm -rf _project && mkdir -p _project
+            unzip -q -o "$ZIP" -d _project
+            SEARCH=_project
+          elif [ -n "${ROOT:-}" ]; then
+            echo "Using files already in repo"
+            SEARCH=.
+          else
+            echo "::error::Project kedaikala. Repo root la .zip (RaceRoad.csproj ullathu) illa extracted files upload pannunga."
+            exit 1
+          fi
+
+          # csproj with an *-android target
+          CSPROJ=$(grep -rl --include='*.csproj' -E 'net[0-9]+\.[0-9]+-android' "$SEARCH" | head -1 || true)
+          if [ -z "$CSPROJ" ]; then
+            echo "::error::net8.0-android csproj kedaikala (zip kulla RaceRoad.csproj irukkanum)."
+            exit 1
+          fi
+
+          TFM=$(grep -oE 'net[0-9]+\.[0-9]+-android' "$CSPROJ" | head -1)
+          DOTNET_MAJOR=$(echo "$TFM" | sed -E 's/net([0-9]+)\..*/\1/')
+          APP=$(basename "$CSPROJ" .csproj)
+
+          echo "csproj=$CSPROJ" >> "$GITHUB_OUTPUT"
+          echo "tfm=$TFM" >> "$GITHUB_OUTPUT"
+          echo "dotnet=${DOTNET_MAJOR}.0.x" >> "$GITHUB_OUTPUT"
+          echo "app=$APP" >> "$GITHUB_OUTPUT"
+          echo "Project: $CSPROJ  ($TFM)"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ steps.proj.outputs.dotnet }}
+
+      - name: Cache NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ steps.proj.outputs.tfm }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-${{ steps.proj.outputs.tfm }}-
+
+      - name: Install Android workload
+        run: dotnet workload install android
+
+      - name: Install Android SDK dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build "${{ steps.proj.outputs.csproj }}" \
+            -t:InstallAndroidDependencies \
+            -f "${{ steps.proj.outputs.tfm }}" \
+            -p:AndroidSdkDirectory="${ANDROID_HOME:-$HOME/android-sdk}" \
+            -p:AcceptAndroidSDKLicenses=True
+
+      # ---------------------------------------------------------------
+      # 2. Build (optional release signing: secrets irundha use pannum)
+      # ---------------------------------------------------------------
+      - name: Build APK
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 || secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SIGN_ARGS=()
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "Release keystore found - signing with it"
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            SIGN_ARGS=(
+              -p:AndroidKeyStore=true
+              -p:AndroidSigningKeyStore="$RUNNER_TEMP/release.keystore"
+              -p:AndroidSigningStorePass=env:KEYSTORE_PASSWORD
+              -p:AndroidSigningKeyAlias="$KEY_ALIAS"
+              -p:AndroidSigningKeyPass=env:KEY_PASSWORD
+            )
+          else
+            echo "No keystore secrets - APK will be debug-signed (install panna podhum)"
+          fi
+
+          dotnet publish "${{ steps.proj.outputs.csproj }}" \
+            -c Release \
+            -f "${{ steps.proj.outputs.tfm }}" \
+            -p:AndroidPackageFormat=apk \
+            -p:AcceptAndroidSDKLicenses=True \
+            -o "$GITHUB_WORKSPACE/out" \
+            "${SIGN_ARGS[@]}" 2>&1 | tee build.log
+
+      - name: Collect APK
+        id: apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=$(find out -name '*-Signed.apk' | head -1 || true)
+          if [ -z "$APK" ]; then APK=$(find out -name '*.apk' | head -1 || true); fi
+          if [ -z "$APK" ]; then
+            echo "::error::APK produce aagala. build.log paarunga."
+            exit 1
+          fi
+          NAME="${{ steps.proj.outputs.app }}-build${{ github.run_number }}.apk"
+          cp "$APK" "$NAME"
+          SIZE=$(du -h "$NAME" | cut -f1)
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          {
+            echo "### APK ready"
+            echo "- File: \`$NAME\` ($SIZE)"
+            echo "- Download: Releases tab or Artifacts"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.proj.outputs.app }}-apk
+          path: ${{ steps.apk.outputs.name }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: ${{ steps.proj.outputs.app }} build ${{ github.run_number }}
+          body: "Auto-built APK from commit ${{ github.sha }}"
+          files: ${{ steps.apk.outputs.name }}
+
+      - name: Upload build log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
